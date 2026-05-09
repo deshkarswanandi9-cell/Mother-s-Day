@@ -1,0 +1,149 @@
+# Copies chat attachments + project assets into public/media/photos as mom-01.*, mom-02.*, ...
+# Default "auto" scans:
+#   - %USERPROFILE%\.cursor\projects\c-Users-Swanandi-Deshkar-Mothers-Day\assets
+#   - %APPDATA%\Cursor\User\workspaceStorage\*\images (where Cursor saves pasted uploads)
+#
+# Usage (from Mothers_Day project root):
+#   powershell -ExecutionPolicy Bypass -File .\scripts\sync-mom-photos.ps1
+#   powershell -ExecutionPolicy Bypass -File .\scripts\sync-mom-photos.ps1 -Source "D:\Pictures\Mom"
+
+param(
+  [string]$Source = "auto"
+)
+
+$ErrorActionPreference = "Stop"
+$root = Split-Path -Parent $PSScriptRoot
+$dst = Join-Path $root "public\media\photos"
+
+function Get-GallerySourceFiles([string]$Mode) {
+  $col = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+
+  function AddFolder([string]$Folder) {
+    if (-not $Folder -or -not (Test-Path -LiteralPath $Folder)) { return }
+    foreach ($glob in "*.png", "*.jpg", "*.jpeg", "*.webp") {
+      foreach ($f in @(Get-ChildItem -LiteralPath $Folder -File -Filter $glob -ErrorAction SilentlyContinue)) {
+        if (-not [string]::IsNullOrWhiteSpace($f.FullName) -and (Test-Path -LiteralPath $f.FullName)) {
+          [void]$col.Add($f)
+        }
+      }
+    }
+  }
+
+  if ($Mode -eq "auto") {
+    $projAssets = Join-Path $env:USERPROFILE ".cursor\projects\c-Users-Swanandi-Deshkar-Mothers-Day\assets"
+    AddFolder $projAssets
+
+    $wsRoot = Join-Path $env:APPDATA "Cursor\User\workspaceStorage"
+    if (Test-Path -LiteralPath $wsRoot) {
+      foreach ($ws in @(Get-ChildItem -LiteralPath $wsRoot -Directory -ErrorAction SilentlyContinue)) {
+        AddFolder (Join-Path $ws.FullName "images")
+      }
+    }
+  } else {
+    if (-not (Test-Path -LiteralPath $Mode)) {
+      Write-Host "Source folder not found: $Mode" -ForegroundColor Yellow
+      return @()
+    }
+    AddFolder $Mode
+  }
+
+  ($col.ToArray() | Sort-Object @{ Expression = "LastWriteTime"; Ascending = $true }, FullName -Unique)
+}
+
+New-Item -ItemType Directory -Force -Path $dst | Out-Null
+
+$images = @(Get-GallerySourceFiles $Source)
+
+if (-not $images.Length) {
+  Write-Host "No image files found. Try: .\scripts\sync-mom-photos.ps1 -Source `"C:\path\to\photos`"" -ForegroundColor Yellow
+  exit 1
+}
+
+$i = 1
+foreach ($f in $images) {
+  $ext = $f.Extension.ToLowerInvariant()
+  if ($ext -eq ".jpeg") { $ext = ".jpg" }
+  $target = Join-Path $dst ("mom-{0:D2}{1}" -f $i, $ext)
+  Copy-Item -LiteralPath $f.FullName -Destination $target -Force
+  Write-Host ("{0:D2}: {1} -> {2}" -f $i, $f.Name, (Split-Path -Leaf $target))
+  $i++
+}
+
+$candidates = @(
+  @{ Like = "*WhatsApp*"; Out = "hero" },
+  @{ Like = "*34_PM__1_-6cc9cdf6*"; Out = "hero" },
+  @{ Like = "*family*"; Out = "final-bg" },
+  @{ Like = "*park*bench*"; Out = "final-bg" }
+)
+
+if ($Source -ne "auto" -and (Test-Path -LiteralPath $Source)) {
+  foreach ($c in $candidates) {
+    $hit = Get-ChildItem -LiteralPath $Source -File -ErrorAction SilentlyContinue |
+      Where-Object { $_.Name -like ($c.Like) } |
+      Sort-Object Length -Descending |
+      Select-Object -First 1
+    if ($hit -and (Test-Path -LiteralPath $hit.FullName)) {
+      $ext = $hit.Extension.ToLowerInvariant()
+      $outPath = Join-Path $dst (($c.Out) + $ext)
+      Copy-Item -LiteralPath $hit.FullName -Destination $outPath -Force
+      Write-Host "Featured: $($hit.Name) -> $(Split-Path -Leaf $outPath)"
+    }
+  }
+} else {
+  # Default featured: first (chronological) as hero, last as closing mood
+  $first = $images | Select-Object -First 1
+  $last = $images | Select-Object -Last 1
+  if ($first) {
+    $ext = $first.Extension.ToLowerInvariant()
+    Copy-Item -LiteralPath $first.FullName -Destination (Join-Path $dst ("hero" + $ext)) -Force
+    Write-Host "Featured: hero$ext (first in timeline)"
+  }
+  if ($last -and $last.FullName -ne $first.FullName) {
+    $ext = $last.Extension.ToLowerInvariant()
+    Copy-Item -LiteralPath $last.FullName -Destination (Join-Path $dst ("final-bg" + $ext)) -Force
+    Write-Host "Featured: final-bg$ext (last in timeline)"
+  }
+}
+
+for ($p = 1; $p -le 3; $p++) {
+  foreach ($ext in ".png", ".jpg", ".webp") {
+    $posterSrc = Join-Path $dst ("mom-{0:D2}{1}" -f $p, $ext)
+    if (Test-Path -LiteralPath $posterSrc) {
+      Copy-Item -LiteralPath $posterSrc -Destination (Join-Path $dst ("poster{0}.png" -f $p)) -Force
+      break
+    }
+  }
+}
+
+$manifest = @()
+$j = 1
+Get-ChildItem -LiteralPath $dst -File | Where-Object { $_.Name -like "mom-*" } | Sort-Object Name | ForEach-Object {
+  $manifest += [pscustomobject]@{ id = $j; filename = $_.Name }
+  $j++
+}
+
+$manifestPath = Join-Path $dst "manifest.json"
+$manifest | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $manifestPath -Encoding UTF8
+Write-Host "Wrote $manifestPath" -ForegroundColor Cyan
+
+$galleryNames = @(Get-ChildItem -LiteralPath $dst -File | Where-Object { $_.Name -like "mom-*.*" } | Sort-Object Name | ForEach-Object { $_.Name })
+$quoted = foreach ($n in $galleryNames) { "`"$n`"" }
+$galleryJs = "// AUTO-GENERATED by scripts/sync-mom-photos.ps1 — do not edit by hand.`nexport const galleryFiles = [`n  " + (($quoted -join ",`n  ")) + "`n]`n"
+$galleryJsPath = Join-Path $root "src\data\galleryFiles.generated.js"
+Set-Content -LiteralPath $galleryJsPath -Value $galleryJs -Encoding UTF8
+Write-Host "Updated $galleryJsPath" -ForegroundColor Cyan
+
+$heroPick = @(Get-ChildItem -LiteralPath $dst -File -Filter "hero.*") | Select-Object -First 1
+$finalPick = @(Get-ChildItem -LiteralPath $dst -File -Filter "final-bg.*") | Select-Object -First 1
+$heroName = if ($heroPick) { $heroPick.Name } else { "hero.png" }
+$finalName = if ($finalPick) { $finalPick.Name } else { "final-bg.png" }
+$featuredJs = @"
+// AUTO-GENERATED by scripts/sync-mom-photos.ps1 — do not edit by hand.
+export const featuredHeroFile = "$heroName"
+export const featuredFinalBgFile = "$finalName"
+
+"@
+Set-Content -LiteralPath (Join-Path $root "src\data\featured.generated.js") -Value $featuredJs -Encoding UTF8
+Write-Host "Updated featured.generated.js" -ForegroundColor Cyan
+
+Write-Host "Done. $($images.Length) photos -> $dst" -ForegroundColor Green
